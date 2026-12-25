@@ -49,9 +49,9 @@ pub fn read_auth_file_at(path: &Path) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
-/// 读取当前生效的 WorkBuddy 登录态：退出标记存在时视为未登录（即使残留旧 .info）。
+/// 读取当前生效的 WorkBuddy 登录态：退出标记生效时视为未登录（即使残留旧 .info）。
 pub fn live_auth_snapshot_at(path: &Path) -> Option<Value> {
-    if logout_marker_path(path).exists() {
+    if logout_marker_active(path) {
         return None;
     }
     read_auth_file_at(path)
@@ -544,7 +544,7 @@ pub fn write_refreshed_tokens_to_auth_file_at(
     expected_refresh: &Value,
     path: &Path,
 ) -> Result<bool, String> {
-    if expected_uid.trim().is_empty() || logout_marker_path(path).exists() {
+    if expected_uid.trim().is_empty() || logout_marker_active(path) {
         return Ok(false);
     }
     let mut root = match read_auth_file_at(path) {
@@ -631,6 +631,25 @@ pub fn write_refreshed_tokens_to_auth_file_at(
         return Err("登录态写后校验失败".to_string());
     }
     Ok(true)
+}
+
+/// 官方 `<登录文件>.logged-out` 退出标记是否仍然生效：标记存在且不早于登录文件
+/// 修改时间（或登录文件已不存在）才代表当前处于主动退出。用户重新登录写入更新的
+/// 登录文件后，残留标记不再屏蔽宿主正在使用的新会话；只判断标记是否存在会把这种
+/// 情况误判为未登录。
+pub fn logout_marker_active(auth_path: &Path) -> bool {
+    let marker = logout_marker_path(auth_path);
+    let Ok(marker_meta) = std::fs::metadata(&marker) else {
+        return false;
+    };
+    let Ok(auth_meta) = std::fs::metadata(auth_path) else {
+        return true;
+    };
+    match (marker_meta.modified(), auth_meta.modified()) {
+        (Ok(marker_mtime), Ok(auth_mtime)) => marker_mtime >= auth_mtime,
+        // 平台无法读取修改时间时保守按生效处理（与旧行为一致）。
+        _ => true,
+    }
 }
 
 /// 官方退出标记是在完整认证文件名后追加后缀，不能替换 `.info` 扩展名。
@@ -1045,6 +1064,79 @@ mod tests {
         std::fs::remove_file(dir.marker_path(WbVariant::Cn)).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(live_auth_snapshot_at(&path).is_none());
+    }
+
+    #[test]
+    fn stale_logout_marker_does_not_mask_relogin() {
+        let dir = TempAuthDir::new();
+        let path = dir.auth_path(WbVariant::Cn);
+        let marker = dir.marker_path(WbVariant::Cn);
+        std::fs::write(&marker, "logged-out").unwrap();
+        // 只有标记没有登录文件：仍视为已退出。
+        assert!(logout_marker_active(&path));
+
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(
+            &path,
+            serde_json::to_string(&sample_snapshot("u-1", json!("AT-1"), json!("RT-1"), 1000))
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            !logout_marker_active(&path),
+            "登录文件晚于残留标记时不应视为已退出"
+        );
+        let snapshot = live_auth_snapshot_at(&path).expect("重新登录后的更新登录文件应生效");
+        assert_eq!(snapshot_account_uid(&snapshot).as_deref(), Some("u-1"));
+    }
+
+    #[test]
+    fn stale_logout_marker_does_not_block_refreshed_token_writeback() {
+        let dir = TempAuthDir::new();
+        let path = dir.auth_path(WbVariant::Cn);
+        let marker = dir.marker_path(WbVariant::Cn);
+        let now = now_ms();
+        let snapshot_text =
+            serde_json::to_string(&sample_snapshot("u-1", json!("AT-1"), json!("RT-1"), 1000))
+                .unwrap();
+        std::fs::write(&path, &snapshot_text).unwrap();
+        std::fs::write(&marker, "logged-out").unwrap();
+        let account = json!({
+            "uid": "u-1",
+            "access_token": "AT-2",
+            "refresh_token": "RT-2",
+            "token_type": "Bearer",
+            "expiresAt": now + 3_600_000,
+            "refreshExpiresAt": now + 86_400_000,
+            "refreshedAt": now,
+        });
+        // 标记生效时不向已退出登录态写回。
+        assert!(!write_refreshed_tokens_to_auth_file_at(
+            &account,
+            "u-1",
+            &json!("AT-1"),
+            &json!("RT-1"),
+            &path
+        )
+        .unwrap());
+
+        // 重新登录写入更新的登录文件后，残留标记不再阻止写回。
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(&path, &snapshot_text).unwrap();
+        assert!(!logout_marker_active(&path));
+        assert!(write_refreshed_tokens_to_auth_file_at(
+            &account,
+            "u-1",
+            &json!("AT-1"),
+            &json!("RT-1"),
+            &path
+        )
+        .unwrap());
+        assert_eq!(
+            read_auth_file_at(&path).unwrap()["auth"]["accessToken"],
+            "AT-2"
+        );
     }
 
     #[test]
