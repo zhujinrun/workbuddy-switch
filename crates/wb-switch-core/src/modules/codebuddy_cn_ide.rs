@@ -89,7 +89,27 @@ pub fn build_session_json(acc: &Value) -> String {
     let refresh_token = get_str(acc, "refresh_token").unwrap_or_default();
     let access_token = get_str(acc, "access_token").unwrap_or_default();
     let token_type = get_str(acc, "token_type").unwrap_or_else(|| "Bearer".to_string());
+    let now = now_ms();
     let expires_at = acc.get("expiresAt").and_then(|v| v.as_i64()).unwrap_or(0);
+    let refresh_expires_at = acc
+        .get("refreshExpiresAt")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let refreshed_at = acc
+        .get("refreshedAt")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(now);
+    // 官方 IDE 会话 JSON 的 expiresIn / refreshExpiresIn 是相对秒数，不是绝对时间戳；
+    // refreshExpiresAt 与 lastRefreshTime 也要用账号库真实时效，填 0 或 now 会让注入会话立即失效。
+    let expires_in = ((expires_at - now) / 1000).max(0);
+    let refresh_expires_in = ((refresh_expires_at - now) / 1000).max(0);
+    let auth_raw = acc.get("auth_raw").filter(|v| v.is_object());
+    let session_state = auth_raw
+        .and_then(|a| get_str(a, "sessionState"))
+        .unwrap_or_default();
+    let scope = auth_raw
+        .and_then(|a| get_str(a, "scope"))
+        .unwrap_or_default();
 
     json!({
         "id": "Tencent-Cloud.genie-ide-cn",
@@ -115,10 +135,12 @@ pub fn build_session_json(acc: &Value) -> String {
             "tokenType": token_type,
             "domain": domain,
             "expiresAt": expires_at,
-            "expiresIn": expires_at,
-            "refreshExpiresIn": 0,
-            "refreshExpiresAt": 0,
-            "lastRefreshTime": now_ms(),
+            "expiresIn": expires_in,
+            "refreshExpiresIn": refresh_expires_in,
+            "refreshExpiresAt": refresh_expires_at,
+            "lastRefreshTime": refreshed_at,
+            "sessionState": session_state,
+            "scope": scope,
         }
     })
     .to_string()
@@ -1748,6 +1770,34 @@ mod tests {
         assert_eq!(v["auth"]["accessToken"], "tok-abc");
         assert_eq!(v["account"]["uid"], "u-42");
         assert_eq!(v["id"], "Tencent-Cloud.genie-ide-cn");
+    }
+
+    #[test]
+    fn session_json_writes_relative_expiry_and_real_refresh_timestamps() {
+        let now = now_ms();
+        let acc = json!({
+            "uid": "u-42",
+            "access_token": "tok-abc",
+            "refresh_token": "rt-1",
+            "expiresAt": now + 3_600_000,
+            "refreshExpiresAt": now + 7_200_000,
+            "refreshedAt": now - 10_000,
+            "auth_raw": {
+                "sessionState": "sess-1",
+                "scope": "openid profile offline_access"
+            },
+        });
+        let v: Value = serde_json::from_str(&build_session_json(&acc)).unwrap();
+        let auth = &v["auth"];
+        assert!((3598..=3600).contains(&auth["expiresIn"].as_i64().unwrap()));
+        assert!((7198..=7200).contains(&auth["refreshExpiresIn"].as_i64().unwrap()));
+        assert_eq!(auth["expiresAt"], now + 3_600_000);
+        assert_eq!(auth["refreshExpiresAt"], now + 7_200_000);
+        assert_eq!(auth["lastRefreshTime"], now - 10_000);
+        assert_eq!(auth["sessionState"], "sess-1");
+        assert_eq!(auth["scope"], "openid profile offline_access");
+        // 相对秒数不得回退成绝对时间戳。
+        assert!(auth["expiresIn"].as_i64().unwrap() < auth["expiresAt"].as_i64().unwrap());
     }
 
     #[test]
