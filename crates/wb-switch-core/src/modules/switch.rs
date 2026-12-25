@@ -156,6 +156,10 @@ pub fn switch_account(
     progress("开始切换账号…");
     let mut acc =
         account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
+    // 在关闭 WorkBuddy / 复制会话之前拦截：没有原生快照的扫码链切入后会被平台吊销。
+    if let Some(reason) = auth_file::native_snapshot_switch_block_reason(&acc) {
+        return Err(reason);
+    }
     // 档位以账号自身为准：签名里的参数无法表达「用 A 档位操作 B 档位账号」。
     let variant = account::variant_of(&acc);
     let backup = auth_file::backup_auth_file(variant);

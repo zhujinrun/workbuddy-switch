@@ -359,6 +359,25 @@ pub fn restorable_snapshot_for_account(acc: &Value) -> Option<Value> {
     Some(snapshot.clone())
 }
 
+/// 切号写入 WorkBuddy `.info` 前的准入理由：仅放行 WorkBuddy / IDE 原生登录捕获的快照。
+///
+/// 实测结论（5.13.2）：OAuth 扫码签出的明文链，即便补齐 `X-Client-*` 与
+/// `X-Device-Token` 把 `acr` 抬到 1，切入 WorkBuddy 后仍在首次刷新时被平台拒绝
+/// （401 / 12153，`renderer.auth_expired / confirmed_expiry`），并连带吊销服务端会话、
+/// 删除 `.info` 与写入 `.logged-out`。因此不再把扫码链写入 WorkBuddy，
+/// 只有宿主原生登录并同步进来的可恢复快照允许原样写回。
+pub fn native_snapshot_switch_block_reason(acc: &Value) -> Option<String> {
+    if restorable_snapshot_for_account(acc).is_some() {
+        return None;
+    }
+    Some(
+        "目标账号没有可恢复的 WorkBuddy 原生登录快照，已中止切换：\
+         OAuth 扫码凭据切入 WorkBuddy 后会被平台拒绝刷新并吊销整条会话链。\
+         请在 WorkBuddy 中原生登录该账号，再点「同步本机」后重试"
+            .to_string(),
+    )
+}
+
 /// 写回官方快照时合并当前 `.info` 与快照里的账号列表，避免切换后其他账号从 allAccounts 丢失。
 fn merge_snapshot_all_accounts(snapshot: &Value, existing: &Value, acc: &Value) -> Vec<Value> {
     let mut merged: Vec<Value> = Vec::new();
@@ -484,6 +503,9 @@ fn write_account_to_auth_file_at(acc: &Value, path: &Path) -> Result<(), String>
             .cloned()
             .unwrap_or(Value::Null);
         return write_auth_root_at(path, &session, &expected);
+    }
+    if let Some(reason) = native_snapshot_switch_block_reason(acc) {
+        return Err(reason);
     }
     eprintln!(
         "[auth] write_account: existing is_object={} allAccounts_len={}",
@@ -786,6 +808,17 @@ mod tests {
         }
     }
 
+    fn native_account_for_test(uid: &str, token: Value) -> Value {
+        let snapshot = sample_snapshot(uid, token.clone(), json!("test-refresh-token"), 2000);
+        json!({
+            "uid": uid,
+            "access_token": token,
+            "refresh_token": "test-refresh-token",
+            "refreshedAt": 1000i64,
+            "workbuddy_auth": snapshot,
+        })
+    }
+
     #[test]
     fn successful_auth_write_clears_only_target_logout_marker() {
         for variant in [WbVariant::Cn, WbVariant::Ai] {
@@ -805,7 +838,7 @@ mod tests {
                 std::fs::write(&marker, "logged-out").unwrap();
                 std::fs::write(&other_marker, "other-logout").unwrap();
                 std::fs::write(&other_path, "other-session").unwrap();
-                let account = json!({"uid": "target", "access_token": token});
+                let account = native_account_for_test("target", token.clone());
 
                 write_account_to_auth_file_at(&account, &path).unwrap();
 
@@ -832,7 +865,7 @@ mod tests {
     fn auth_write_without_logout_marker_remains_idempotent() {
         let dir = TempAuthDir::new();
         let path = dir.auth_path(WbVariant::Cn);
-        let account = json!({"uid": "target", "access_token": "test-access-token"});
+        let account = native_account_for_test("target", json!("test-access-token"));
 
         write_account_to_auth_file_at(&account, &path).unwrap();
         write_account_to_auth_file_at(&account, &path).unwrap();
@@ -840,7 +873,14 @@ mod tests {
         assert!(!dir.marker_path(WbVariant::Cn).exists());
         let written = read_auth_file_at(&path).unwrap();
         assert_eq!(written["auth"]["accessToken"], "test-access-token");
-        assert_eq!(written["allAccounts"].as_array().unwrap().len(), 1);
+        let uids: Vec<&str> = written["allAccounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.get("uid").and_then(Value::as_str))
+            .collect();
+        assert!(uids.contains(&"target"));
+        assert_eq!(uids.len(), 2, "原生快照自带账号列表应保留");
     }
 
     #[test]
@@ -883,7 +923,7 @@ mod tests {
         // 用同名非空目录模拟无法 remove_file 的标记，不依赖平台权限行为。
         std::fs::create_dir(&marker).unwrap();
         std::fs::write(marker.join("keep"), "existing-data").unwrap();
-        let account = json!({"uid": "target", "access_token": "test-access-token"});
+        let account = native_account_for_test("target", json!("test-access-token"));
 
         let error = write_account_to_auth_file_at(&account, &path).unwrap_err();
 
@@ -1274,33 +1314,58 @@ mod tests {
     }
 
     #[test]
-    fn switch_falls_back_to_plaintext_when_snapshot_is_unusable() {
+    fn switch_rejects_qr_plaintext_when_snapshot_is_unusable() {
         let cases = [
+            // 无原生快照（OAuth 扫码新建）
+            None,
             // uid 不匹配
-            (json!("u-other"), 2000i64, 1000i64),
+            Some((json!("u-other"), 2000i64, 1000i64)),
             // 快照旧于账号库凭据
-            (json!("u-1"), 500i64, 1000i64),
+            Some((json!("u-1"), 500i64, 1000i64)),
         ];
-        for (snapshot_uid, snapshot_time, account_time) in cases {
+        for case in cases {
             let dir = TempAuthDir::new();
             let path = dir.auth_path(WbVariant::Cn);
-            let snapshot = sample_snapshot(
-                snapshot_uid.as_str().unwrap(),
-                json!("snap-at"),
-                json!("snap-rt"),
-                snapshot_time,
-            );
+            std::fs::write(
+                &path,
+                r#"{"account":{"uid":"other"},"auth":{"accessToken":"keep"}}"#,
+            )
+            .unwrap();
+            let snapshot = case.map(|(snapshot_uid, snapshot_time, _)| {
+                sample_snapshot(
+                    snapshot_uid.as_str().unwrap(),
+                    json!("snap-at"),
+                    json!("snap-rt"),
+                    snapshot_time,
+                )
+            });
             let account = json!({
                 "uid": "u-1",
                 "access_token": "plain-at",
                 "refresh_token": "plain-rt",
-                "refreshedAt": account_time,
+                "refreshedAt": 1000i64,
                 "workbuddy_auth": snapshot,
             });
-            write_account_to_auth_file_at(&account, &path).unwrap();
+            assert!(native_snapshot_switch_block_reason(&account).is_some());
+            assert!(write_account_to_auth_file_at(&account, &path).is_err());
             let root = read_auth_file_at(&path).unwrap();
-            assert_eq!(root["auth"]["accessToken"], "plain-at");
-            assert_eq!(root["auth"]["refreshToken"], "plain-rt");
+            assert_eq!(
+                root["auth"]["accessToken"], "keep",
+                "被拒切换不得改写 .info"
+            );
         }
+    }
+
+    #[test]
+    fn native_snapshot_switch_block_reason_allows_restorable_snapshot() {
+        let snapshot = sample_snapshot("u-1", json!("snap-at"), json!("snap-rt"), 2000);
+        let account = json!({
+            "uid": "u-1",
+            "access_token": "plain-at",
+            "refresh_token": "plain-rt",
+            "refreshedAt": 1000i64,
+            "workbuddy_auth": snapshot,
+        });
+        assert_eq!(native_snapshot_switch_block_reason(&account), None);
     }
 }
