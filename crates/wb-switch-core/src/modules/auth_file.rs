@@ -194,10 +194,9 @@ pub fn apply_plain_auth_tokens(account: &mut Value, tokens: &PlainAuthTokens) ->
     }
     if changed {
         if let Some(obj) = account.as_object_mut() {
-            if obj.remove("needs_relogin").is_some() || obj.remove("needs_relogin_reason").is_some()
-            {
-                // 已获得更新凭据，错误标记已清除；changed 已为 true。
-            }
+            // 已获得更新凭据，错误标记与原因一并清除（不能依赖 `||` 短路，否则只删掉前者）。
+            let _ = obj.remove("needs_relogin");
+            let _ = obj.remove("needs_relogin_reason");
         }
     }
     changed

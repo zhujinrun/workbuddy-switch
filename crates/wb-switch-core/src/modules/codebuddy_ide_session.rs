@@ -250,13 +250,16 @@ fn switch_ide_with_copy(
     if items.is_empty() && sync_selections.is_empty() {
         return flavor.switch_account(account_id, restart);
     }
-    let acc =
+    let mut acc =
         account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
     let target_uid = get_str(&acc, "uid")
         .ok_or_else(|| "账号缺少 uid，无法定位 CodeBuddy IDE 会话目录".to_string())?;
 
     // 与对应档位的 `switch_account` 同序：先把「注定失败」的目标挡在关闭之前。
-    let (_, data_dir) = flavor.validate_switch_target(account_id)?;
+    // 校验可能顺带同步账号库明文凭据，因此注入必须使用校验返回的最新账号条目，
+    // 否则「目标=当前 IDE 账号且仅同步会话」路径会用校验前读到的旧凭据注入。
+    let (fresh_acc, data_dir) = flavor.validate_switch_target(account_id)?;
+    acc = fresh_acc;
 
     // This store is shared by domestic and international IDE variants. Serialize the
     // complete link/copy/sync sequence namespace-wide, in addition to the legacy variant gate.

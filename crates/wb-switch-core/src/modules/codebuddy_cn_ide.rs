@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::modules::account::{self, get_str};
+use crate::modules::auth_file::{self, PlainAuthTokens};
 #[cfg(not(target_os = "windows"))]
 use crate::modules::config::home_dir;
 use crate::modules::config::{
@@ -205,6 +206,359 @@ pub(crate) fn match_account_for_token(uid: Option<&str>, token: &str) -> Option<
     accounts
         .into_iter()
         .find(|a| get_str(a, "access_token").as_deref() == Some(token))
+}
+
+/// 本机 IDE 当前登录态（来自共享明文 `.info` 或 `state.vscdb` secret）的解析结果。
+#[derive(Debug, Clone)]
+struct IdeLoginCreds {
+    uid: String,
+    tokens: PlainAuthTokens,
+    source: &'static str,
+    last_refresh_ms: i64,
+}
+
+// 新版共享登录文件：`CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.genie-ide-cn*.info`。
+// 只读、不联网；它是 IDE 登录/刷新后写入的明文凭据，可用于更新账号库。
+const SHARED_CN_IDE_AUTH_PREFIX: &str = "Tencent-Cloud.genie-ide-cn";
+
+fn shared_cn_ide_auth_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let base = dirs::data_local_dir()?;
+    #[cfg(not(target_os = "windows"))]
+    let base = dirs::data_dir()?;
+    Some(
+        base.join("CodeBuddyExtension")
+            .join("Data")
+            .join("Public")
+            .join("auth"),
+    )
+}
+
+/// 在共享登录目录中挑选最新的 CN IDE 明文 `.info`（前缀匹配，兼容文件名细微变化）。
+fn newest_shared_cn_ide_info_in(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(SHARED_CN_IDE_AUTH_PREFIX) || !name.ends_with(".info") {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(current, _)| modified > *current) {
+            best = Some((modified, path));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+fn clean_plain_tokens(mut tokens: PlainAuthTokens) -> PlainAuthTokens {
+    if tokens.expires_at.is_some_and(|v| v <= 0) {
+        tokens.expires_at = None;
+    }
+    if tokens.refresh_expires_at.is_some_and(|v| v <= 0) {
+        tokens.refresh_expires_at = None;
+    }
+    if tokens.last_refresh_time.is_some_and(|v| v <= 0) {
+        tokens.last_refresh_time = None;
+    }
+    tokens
+}
+
+fn parse_ide_shared_info(
+    root: &Value,
+    mtime_ms: i64,
+    source: &'static str,
+) -> Option<IdeLoginCreds> {
+    let uid = auth_file::snapshot_account_uid(root)?;
+    let mut tokens = clean_plain_tokens(auth_file::plain_tokens_from_auth_snapshot(root)?);
+    if tokens.last_refresh_time.is_none() {
+        tokens.last_refresh_time = Some(mtime_ms);
+    }
+    let last_refresh_ms = tokens.last_refresh_time.unwrap_or(mtime_ms);
+    Some(IdeLoginCreds {
+        uid,
+        tokens,
+        source,
+        last_refresh_ms,
+    })
+}
+
+fn read_shared_ide_login_creds() -> Option<IdeLoginCreds> {
+    let dir = shared_cn_ide_auth_dir()?;
+    let path = newest_shared_cn_ide_info_in(&dir)?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let root: Value = serde_json::from_str(&text).ok()?;
+    let mtime_ms = std::fs::metadata(&path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or_else(now_ms);
+    parse_ide_shared_info(&root, mtime_ms, "shared-info")
+}
+
+/// 兼容旧版/共享文件缺失：从已解密的本机 IDE secret JSON 构造同样的凭据元数据。
+fn tokens_from_secret_root(root: &Value, access: String) -> PlainAuthTokens {
+    let auth = root.get("auth");
+    let pick = |key: &str| -> Option<Value> {
+        root.get(key)
+            .or_else(|| auth.and_then(|a| a.get(key)))
+            .cloned()
+    };
+    let text = |key: &str| -> Option<String> {
+        pick(key)
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.trim().is_empty())
+    };
+    let ts = |key: &str| -> Option<i64> { pick(key).and_then(|v| v.as_i64()).filter(|v| *v > 0) };
+    PlainAuthTokens {
+        access_token: access,
+        refresh_token: text("refreshToken").or_else(|| text("refresh_token")),
+        token_type: text("tokenType").or_else(|| text("token_type")),
+        domain: text("domain"),
+        expires_at: ts("expiresAt"),
+        refresh_expires_at: ts("refreshExpiresAt"),
+        last_refresh_time: ts("lastRefreshTime"),
+    }
+}
+
+fn read_secret_ide_login_creds() -> Option<IdeLoginCreds> {
+    let secret = read_codebuddy_cn_secret(None).ok().flatten()?;
+    let (uid, access) = parse_token_from_secret(&secret)?;
+    let uid = uid?;
+    let root: Value = serde_json::from_str(&secret).ok()?;
+    let tokens = tokens_from_secret_root(&root, access);
+    // 真实 IDE secret 带 `auth.lastRefreshTime`；缺失时不伪造"现在"，避免把旧令牌伪装成新鲜。
+    let last_refresh_ms = tokens.last_refresh_time.unwrap_or(0);
+    Some(IdeLoginCreds {
+        uid,
+        tokens,
+        source: "state-secret",
+        last_refresh_ms,
+    })
+}
+
+/// 同时读取共享明文 `.info` 与 `state.vscdb` secret，取刷新时间更新的一份。
+///
+/// 正常两者一致；若 IDE 刚完成刷新只更新了其中一处，优先使用更新的凭据，
+/// 避免把旧凭据同步回账号库或写入 IDE。时间相同时以 IDE 实际读取的 secret 为准。
+fn read_current_ide_login_creds() -> Option<IdeLoginCreds> {
+    let shared = read_shared_ide_login_creds();
+    let secret = read_secret_ide_login_creds();
+    match (shared, secret) {
+        (Some(shared), Some(secret)) => {
+            if secret.last_refresh_ms >= shared.last_refresh_ms {
+                Some(secret)
+            } else {
+                Some(shared)
+            }
+        }
+        (Some(shared), None) => Some(shared),
+        (None, secret) => secret,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialSyncOutcome {
+    Updated,
+    AlreadyCurrent,
+    KeptNewerStore,
+}
+
+/// 把 IDE 当前明文凭据写入同 uid 账号；仅当传入凭据不早于账号库 `refreshedAt` 时覆盖，
+/// 防止较旧的共享文件（或旧 secret）反向覆盖账号库中更新的凭据。
+fn apply_ide_creds_to_accounts(
+    accounts: &mut [Value],
+    creds: &IdeLoginCreds,
+) -> Option<(usize, CredentialSyncOutcome)> {
+    let index = accounts
+        .iter()
+        .position(|account| get_str(account, "uid").as_deref() == Some(creds.uid.as_str()))?;
+    let existing = &accounts[index];
+    let existing_time = existing
+        .get("refreshedAt")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let access_matches =
+        get_str(existing, "access_token").as_deref() == Some(creds.tokens.access_token.as_str());
+    let refresh_matches =
+        creds.tokens.refresh_token.as_ref().is_none_or(|token| {
+            get_str(existing, "refresh_token").as_deref() == Some(token.as_str())
+        });
+    if access_matches && refresh_matches {
+        if existing_time == creds.last_refresh_ms {
+            return Some((index, CredentialSyncOutcome::AlreadyCurrent));
+        }
+        if existing_time > creds.last_refresh_ms {
+            return Some((index, CredentialSyncOutcome::KeptNewerStore));
+        }
+        let mut updated = existing.clone();
+        updated["refreshedAt"] = json!(creds.last_refresh_ms);
+        if let Some(obj) = updated.as_object_mut() {
+            obj.remove("needs_relogin");
+            obj.remove("needs_relogin_reason");
+        }
+        accounts[index] = updated;
+        return Some((index, CredentialSyncOutcome::Updated));
+    }
+    if existing_time > creds.last_refresh_ms {
+        return Some((index, CredentialSyncOutcome::KeptNewerStore));
+    }
+    let mut updated = existing.clone();
+    auth_file::apply_plain_auth_tokens(&mut updated, &creds.tokens);
+    if updated.get("refreshedAt").and_then(Value::as_i64) != Some(creds.last_refresh_ms) {
+        updated["refreshedAt"] = json!(creds.last_refresh_ms);
+    }
+    accounts[index] = updated;
+    Some((index, CredentialSyncOutcome::Updated))
+}
+
+fn sync_current_credentials_inner() -> (Value, Option<IdeLoginCreds>) {
+    let Some(creds) = read_current_ide_login_creds() else {
+        return (
+            json!({
+                "ok": true,
+                "synced": false,
+                "matched": false,
+                "status": "no_local_login",
+                "message": "未读取到本机 IDE 明文登录态（可能尚未登录或共享登录文件未生成），未同步凭据。",
+            }),
+            None,
+        );
+    };
+    let mut accounts = account::load_accounts();
+    let Some((index, outcome)) = apply_ide_creds_to_accounts(&mut accounts, &creds) else {
+        return (
+            json!({
+                "ok": true,
+                "synced": false,
+                "matched": false,
+                "status": "not_in_store",
+                "message": "本机 IDE 已登录，但账号库中没有对应账号；未同步（不会新建账号）。",
+            }),
+            Some(creds),
+        );
+    };
+    let account = accounts[index].clone();
+    if outcome == CredentialSyncOutcome::Updated {
+        if let Err(error) = account::save_accounts(&accounts) {
+            return (
+                json!({
+                    "ok": false,
+                    "synced": false,
+                    "matched": true,
+                    "status": "write_failed",
+                    "accountId": get_str(&account, "id"),
+                    "message": format!("同步 IDE 明文凭据写盘失败: {error}"),
+                }),
+                Some(creds),
+            );
+        }
+    }
+    let (status, message) = match outcome {
+        CredentialSyncOutcome::Updated => (
+            "updated",
+            "已从本机 IDE 明文登录态同步凭据（仅本地读取，不联网、不刷新）",
+        ),
+        CredentialSyncOutcome::AlreadyCurrent => {
+            ("already_current", "账号库凭据与 IDE 当前明文登录态一致")
+        }
+        CredentialSyncOutcome::KeptNewerStore => (
+            "kept_newer_store",
+            "账号库凭据比 IDE 共享登录文件更新，已保留账号库凭据",
+        ),
+    };
+    (
+        json!({
+            "ok": true,
+            "synced": outcome == CredentialSyncOutcome::Updated,
+            "matched": true,
+            "status": status,
+            "accountId": get_str(&account, "id"),
+            "account": account::account_meta(&account),
+            "refreshedAt": account.get("refreshedAt").cloned().unwrap_or(Value::Null),
+            "source": creds.source,
+            "message": message,
+        }),
+        Some(creds),
+    )
+}
+
+/// 只读本机 IDE 明文共享登录文件并同步账号库对应账号的明文凭据。
+///
+/// 不访问网络、不调用刷新接口、不新建账号；仅当传入凭据不早于账号库 `refreshedAt` 时覆盖。
+pub fn sync_current_credentials() -> Value {
+    sync_current_credentials_inner().0
+}
+
+fn fmt_ms(ms: i64) -> String {
+    if ms <= 0 {
+        return "未知".to_string();
+    }
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map(|dt| dt.format("%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| format!("时间戳 {ms}"))
+}
+
+/// 切换前凭据新鲜度校验：只在「有本地证据表明账号库凭据落后于在线登录态」时阻止，
+/// 不做网络校验、不猜测其他设备；返回原因供上层在关闭 IDE 前拒绝。
+fn switch_guard_reason(
+    acc: &Value,
+    ide_creds: Option<&IdeLoginCreds>,
+    wb_live: Option<&Value>,
+) -> Option<String> {
+    let uid = get_str(acc, "uid")?;
+    if let Some(exp) = acc
+        .get("expiresAt")
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+    {
+        if exp <= now_ms() {
+            return Some(format!(
+                "账号库 access_token 已过期（有效期至 {}），请先在该账号客户端重新登录并同步后再切换",
+                fmt_ms(exp)
+            ));
+        }
+    }
+    let store_time = acc.get("refreshedAt").and_then(Value::as_i64).unwrap_or(0);
+    if let Some(creds) = ide_creds.filter(|c| c.uid == uid) {
+        let same_access =
+            get_str(acc, "access_token").as_deref() == Some(creds.tokens.access_token.as_str());
+        if !same_access && (creds.last_refresh_ms <= 0 || store_time < creds.last_refresh_ms) {
+            return Some(format!(
+                "目标账号是当前 IDE 登录账号，但账号库凭据（{}）早于 IDE 当前登录态（{}）且同步未生效，请刷新账号页或检查账号库写入权限后重试",
+                fmt_ms(store_time),
+                fmt_ms(creds.last_refresh_ms)
+            ));
+        }
+    }
+    if let Some(live) = wb_live {
+        if auth_file::snapshot_account_uid(live).as_deref() == Some(uid.as_str()) {
+            if let Some(live_time) = auth_file::snapshot_last_refresh_time(live) {
+                if store_time < live_time {
+                    return Some(format!(
+                        "该账号当前在 WorkBuddy 在线（最近刷新 {}），账号库凭据较旧（{}）；直接写入旧令牌可能导致 WorkBuddy 掉线。请先在 WorkBuddy 中退出该账号，或在 IDE 中手动登录该账号完成同步后再切换",
+                        fmt_ms(live_time),
+                        fmt_ms(store_time)
+                    ));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn windows_image_stem(name: &str) -> &str {
@@ -1235,17 +1589,33 @@ pub fn switch_account(account_id: &str, restart: bool) -> Result<Value, String> 
     inject_session_and_finish(account_id, &acc, &data_dir, restart)
 }
 
-/// 切换前置校验：账号存在 + `access_token` 非空 + 用户数据目录存在。返回账号条目与数据目录。
+/// 切换前置校验：本地同步当前 IDE 明文登录态 + 账号存在 + 凭据新鲜度校验 +
+/// `access_token` 非空 + 用户数据目录存在。返回账号条目与数据目录。
 ///
-/// 必须在关闭 IDE **之前**执行：账号不存在、token 为空、数据目录缺失这类「无论怎么关都
-/// 注定失败」的目标，不该让用户的 IDE 被关掉。幂等且廉价，注入前会再次使用返回的数据目录。
+/// 必须在关闭 IDE **之前**执行：账号不存在、token 为空、凭据已落后于在线登录态、
+/// 数据目录缺失这类「无论怎么关都注定失败」的目标，不该让用户的 IDE 被关掉。
+/// 同步动作只读本机 IDE 明文登录文件并写账号库，不联网、不刷新、不访问刷新接口。
 pub(crate) fn validate_switch_target(account_id: &str) -> Result<(Value, PathBuf), String> {
+    // 先同步当前 IDE 登录态：若目标正是当前 IDE 账号，账号库凭据会在此刻更新为最新明文。
+    let (_sync_report, ide_creds) = sync_current_credentials_inner();
     let acc =
         account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
+    if account::is_envelope(&acc, "access_token") {
+        return Err(
+            "账号 access_token 为加密信封，无法直接写入 IDE；请先在 IDE 中登录该账号并完成明文同步"
+                .to_string(),
+        );
+    }
     let token = get_str(&acc, "access_token")
         .ok_or_else(|| "账号缺少 access_token，无法注入 CodeBuddy CN".to_string())?;
     if token.is_empty() {
         return Err("账号 access_token 为空".to_string());
+    }
+    let wb_live = auth_file::live_auth_snapshot(account::variant_of(&acc));
+    if let Some(reason) = switch_guard_reason(&acc, ide_creds.as_ref(), wb_live.as_ref()) {
+        return Err(format!(
+            "已阻止切换：{reason}。本次未关闭 IDE，也未写入任何凭据。"
+        ));
     }
 
     let data_dir =
@@ -1335,13 +1705,17 @@ pub fn detect_current_account() -> Result<Value, String> {
     if let Some(acc) = match_account_for_token(uid.as_deref(), &token) {
         let id = get_str(&acc, "id").unwrap_or_default();
         let _ = set_active_account_id(&id);
+        // 检测成功顺带做本地明文凭据同步（只读共享 `.info`，不联网、不刷新）。
+        let sync = sync_current_credentials();
+        let latest = account::find_account(&id).unwrap_or(acc);
         return Ok(json!({
             "ok": true,
             "found": true,
             "matched": true,
             "accountId": id,
-            "account": account::account_meta(&acc),
+            "account": account::account_meta(&latest),
             "uid": uid,
+            "credentialSync": sync,
         }));
     }
     Ok(json!({
@@ -1683,5 +2057,192 @@ mod tests {
             process::filter_ps_rows(&stdout, &macos_cn_bundle_patterns(None), self_pid);
         let bundle_pids: Vec<u32> = bundle_kept.iter().map(|(pid, _)| *pid).collect();
         assert_eq!(bundle_pids, vec![6001, 6004, 6005]);
+    }
+
+    fn test_creds(uid: &str, access: &str, refresh: &str, last: i64) -> IdeLoginCreds {
+        IdeLoginCreds {
+            uid: uid.to_string(),
+            tokens: PlainAuthTokens {
+                access_token: access.to_string(),
+                refresh_token: Some(refresh.to_string()),
+                token_type: Some("Bearer".to_string()),
+                domain: Some("www.codebuddy.cn".to_string()),
+                expires_at: Some(now_ms() + 86_400_000),
+                refresh_expires_at: Some(now_ms() + 2 * 86_400_000),
+                last_refresh_time: Some(last),
+            },
+            source: "shared-info",
+            last_refresh_ms: last,
+        }
+    }
+
+    #[test]
+    fn parse_ide_shared_info_reads_plain_tokens_and_rejects_envelope() {
+        let root = json!({
+            "account": { "uid": "u-demo-1" },
+            "auth": {
+                "accessToken": "access-demo",
+                "refreshToken": "refresh-demo",
+                "tokenType": "Bearer",
+                "domain": "www.codebuddy.cn",
+                "expiresAt": 2000,
+                "refreshExpiresAt": 3000,
+                "lastRefreshTime": 1500
+            }
+        });
+        let parsed = parse_ide_shared_info(&root, 999, "shared-info").unwrap();
+        assert_eq!(parsed.uid, "u-demo-1");
+        assert_eq!(parsed.tokens.access_token, "access-demo");
+        assert_eq!(parsed.tokens.refresh_token.as_deref(), Some("refresh-demo"));
+        assert_eq!(parsed.tokens.expires_at, Some(2000));
+        assert_eq!(parsed.tokens.refresh_expires_at, Some(3000));
+        assert_eq!(parsed.last_refresh_ms, 1500);
+        assert_eq!(parsed.source, "shared-info");
+
+        let envelope = json!({
+            "account": { "uid": "u-demo-1" },
+            "auth": {
+                "accessToken": { "$wbEncrypted": true, "envelope": "demo" },
+                "refreshToken": "refresh-demo"
+            }
+        });
+        assert!(
+            parse_ide_shared_info(&envelope, 1, "shared-info").is_none(),
+            "加密信封不得当明文同步"
+        );
+    }
+
+    #[test]
+    fn apply_ide_creds_updates_store_and_keeps_newer_store_tokens() {
+        let mut accounts = vec![
+            json!({
+                "id": "a-demo-1",
+                "uid": "u-demo-1",
+                "access_token": "old-access",
+                "refresh_token": "old-refresh",
+                "expiresAt": 1,
+                "refreshedAt": 100,
+                "needs_relogin": true,
+                "needs_relogin_reason": "401"
+            }),
+            json!({
+                "id": "a-demo-2",
+                "uid": "u-demo-2",
+                "access_token": "other-access",
+                "refresh_token": "other-refresh",
+                "refreshedAt": 999
+            }),
+        ];
+        let newer = test_creds("u-demo-1", "new-access", "new-refresh", 200);
+        let (index, outcome) = apply_ide_creds_to_accounts(&mut accounts, &newer).unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(outcome, CredentialSyncOutcome::Updated);
+        assert_eq!(accounts[0]["access_token"], "new-access");
+        assert_eq!(accounts[0]["refresh_token"], "new-refresh");
+        assert_eq!(accounts[0]["refreshedAt"], 200);
+        assert!(accounts[0].get("needs_relogin").is_none());
+        assert!(accounts[0].get("needs_relogin_reason").is_none());
+        assert_eq!(accounts[1]["access_token"], "other-access");
+
+        let older = test_creds("u-demo-1", "older-access", "older-refresh", 150);
+        let (_, outcome) = apply_ide_creds_to_accounts(&mut accounts, &older).unwrap();
+        assert_eq!(outcome, CredentialSyncOutcome::KeptNewerStore);
+        assert_eq!(accounts[0]["access_token"], "new-access");
+
+        let same = test_creds("u-demo-1", "new-access", "new-refresh", 200);
+        let (_, outcome) = apply_ide_creds_to_accounts(&mut accounts, &same).unwrap();
+        assert_eq!(outcome, CredentialSyncOutcome::AlreadyCurrent);
+
+        let missing = test_creds("u-demo-404", "x", "y", 999);
+        assert!(apply_ide_creds_to_accounts(&mut accounts, &missing).is_none());
+    }
+
+    #[test]
+    fn switch_guard_blocks_stale_live_credentials_and_allows_safe_cases() {
+        let future = now_ms() + 86_400_000;
+        let ide = test_creds("u-demo-1", "ide-access", "ide-refresh", 300);
+
+        // 目标 = 当前 IDE 账号但库内仍是旧 token：阻止，提醒同步未生效。
+        let stale_ide = json!({
+            "uid": "u-demo-1",
+            "access_token": "old-access",
+            "refreshedAt": 200,
+            "expiresAt": future
+        });
+        let reason = switch_guard_reason(&stale_ide, Some(&ide), None).expect("应阻止");
+        assert!(reason.contains("当前 IDE 登录账号"), "{reason}");
+
+        // 同步后（token 与时间一致）放行。
+        let synced_ide = json!({
+            "uid": "u-demo-1",
+            "access_token": "ide-access",
+            "refreshedAt": 300,
+            "expiresAt": future
+        });
+        assert!(switch_guard_reason(&synced_ide, Some(&ide), None).is_none());
+
+        // 目标 = WorkBuddy 当前在线账号且库内更旧：阻止，提示可能掉线。
+        let live = json!({
+            "account": { "uid": "u-demo-1" },
+            "auth": { "lastRefreshTime": 400 }
+        });
+        let stale_wb = json!({
+            "uid": "u-demo-1",
+            "access_token": "any",
+            "refreshedAt": 350,
+            "expiresAt": future
+        });
+        let reason = switch_guard_reason(&stale_wb, None, Some(&live)).expect("应阻止");
+        assert!(reason.contains("WorkBuddy 在线"), "{reason}");
+
+        // 库内不早于在线刷新时间则放行。
+        let fresh_wb = json!({
+            "uid": "u-demo-1",
+            "access_token": "any",
+            "refreshedAt": 400,
+            "expiresAt": future
+        });
+        assert!(switch_guard_reason(&fresh_wb, None, Some(&live)).is_none());
+
+        // 与本机在线账号无关的目标：无本地证据时不误拦。
+        let unrelated = json!({
+            "uid": "u-demo-2",
+            "access_token": "other",
+            "refreshedAt": 100,
+            "expiresAt": future
+        });
+        assert!(switch_guard_reason(&unrelated, Some(&ide), Some(&live)).is_none());
+
+        // 已过期的 access_token 一律阻止。
+        let expired = json!({
+            "uid": "u-demo-3",
+            "access_token": "expired",
+            "refreshedAt": 999,
+            "expiresAt": 1
+        });
+        let reason = switch_guard_reason(&expired, None, None).expect("过期应阻止");
+        assert!(reason.contains("已过期"), "{reason}");
+    }
+
+    #[test]
+    fn newest_shared_cn_ide_info_only_matches_cn_ide_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "wb-switch-shared-auth-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("workbuddy-desktop.info"), "{}").unwrap();
+        std::fs::write(dir.join("Tencent-Cloud.genie-ide.info"), "{}").unwrap();
+        std::fs::write(
+            dir.join("Tencent-Cloud.genie-ide-cn@codebuddycn.info"),
+            "{}",
+        )
+        .unwrap();
+        let picked = newest_shared_cn_ide_info_in(&dir).unwrap();
+        assert_eq!(
+            picked.file_name().and_then(|n| n.to_str()),
+            Some("Tencent-Cloud.genie-ide-cn@codebuddycn.info")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
