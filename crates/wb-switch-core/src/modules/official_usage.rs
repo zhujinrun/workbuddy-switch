@@ -16,24 +16,31 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use crate::modules::account::{account_display_name, get_str, variant_of};
+use crate::modules::account::{self, account_display_name, get_str};
 use crate::modules::config::{atomic_write, official_usage_cache_file, store_dir};
 use crate::modules::credits::authenticated_post;
-use crate::modules::variant::WbVariant;
 
 pub const OFFICIAL_USAGE_URL: &str =
     "https://www.workbuddy.cn/billing/meter/get-user-request-usage";
 /// 国际版同构接口（实测存在），形态与 `credits` 的国际版 billing 路径一致，无 `/v2` 前缀。
 pub const AI_OFFICIAL_USAGE_URL: &str =
     "https://www.workbuddy.ai/billing/meter/get-user-request-usage";
+/// 国内版旧 CodeBuddy 签发域的用量接口（access_token 由 codebuddy.cn 签发时使用）。
+pub const CODEBUDDY_OFFICIAL_USAGE_URL: &str =
+    "https://www.codebuddy.cn/billing/meter/get-user-request-usage";
+/// 国际版 CodeBuddy 签发域的用量接口。
+pub const AI_CODEBUDDY_OFFICIAL_USAGE_URL: &str =
+    "https://www.codebuddy.ai/billing/meter/get-user-request-usage";
 
-/// 按账号档位选择官方用量接口 URL，这是唯一的档位分派点。
-/// 绝不跨档位请求：国际版 token 不打国内域，国内版 token 也不打国际域
-/// （会污染统计并触发网关一致性校验失败）。
+/// 官方用量接口 URL：基址按凭据签发域解析（见 [`account::api_base`]），只打官方固定
+/// host；绝不跨档位请求（国际版 token 不打国内域，国内版 token 也不打国际域）。
 fn official_usage_url_for(account: &Value) -> &'static str {
-    match variant_of(account) {
-        WbVariant::Cn => OFFICIAL_USAGE_URL,
-        WbVariant::Ai => AI_OFFICIAL_USAGE_URL,
+    match account::api_base(account) {
+        "https://www.workbuddy.cn" => OFFICIAL_USAGE_URL,
+        "https://www.codebuddy.cn" => CODEBUDDY_OFFICIAL_USAGE_URL,
+        "https://www.codebuddy.ai" => AI_CODEBUDDY_OFFICIAL_USAGE_URL,
+        "https://www.workbuddy.ai" => AI_OFFICIAL_USAGE_URL,
+        _ => OFFICIAL_USAGE_URL,
     }
 }
 pub const OFFICIAL_USAGE_PAGE_SIZE: usize = 3_000;
@@ -1044,15 +1051,27 @@ mod tests {
         assert!(parse_official_usage_cache(r#"{"payload":{"status":"nope"}}"#).is_none());
     }
 
-    /// 档位分派：两档各走自己的域，绝不跨档位。
+    /// 按凭据签发域分派：各官方签发域走各自固定 host，绝不跨档位。
     #[test]
-    fn official_usage_url_follows_account_variant() {
+    fn official_usage_url_follows_credential_issuer() {
+        fn jwt(iss: &str) -> String {
+            use base64::Engine as _;
+            let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            format!(
+                "{}.{}.sig",
+                engine.encode(r#"{"alg":"RS256"}"#),
+                engine.encode(json!({"iss": iss}).to_string())
+            )
+        }
+        // 无签发域、无 domain：回落档位默认端点（国内版 codebuddy.cn）。
         assert_eq!(
             official_usage_url_for(&json!({"uid": "u-1"})),
-            OFFICIAL_USAGE_URL
+            CODEBUDDY_OFFICIAL_USAGE_URL
         );
         assert_eq!(
-            official_usage_url_for(&json!({"uid": "u-1", "variant": "cn"})),
+            official_usage_url_for(
+                &json!({"uid": "u-1", "variant": "cn", "domain": "www.workbuddy.cn", "access_token": "opaque"})
+            ),
             OFFICIAL_USAGE_URL
         );
         assert_eq!(
@@ -1062,6 +1081,25 @@ mod tests {
         assert_eq!(
             official_usage_url_for(&json!({"uid": "u-3", "domain": "www.workbuddy.ai"})),
             AI_OFFICIAL_USAGE_URL
+        );
+        // 签发域优先于账号记录的 domain。
+        assert_eq!(
+            official_usage_url_for(&json!({
+                "uid": "u-4",
+                "variant": "cn",
+                "domain": "www.codebuddy.cn",
+                "access_token": jwt("https://www.workbuddy.cn/auth/realms/copilot"),
+            })),
+            OFFICIAL_USAGE_URL
+        );
+        assert_eq!(
+            official_usage_url_for(&json!({
+                "uid": "u-5",
+                "variant": "ai",
+                "domain": "www.workbuddy.ai",
+                "access_token": jwt("https://www.codebuddy.ai/auth/realms/copilot"),
+            })),
+            AI_CODEBUDDY_OFFICIAL_USAGE_URL
         );
     }
 }

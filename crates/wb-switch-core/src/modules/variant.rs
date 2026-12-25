@@ -13,6 +13,10 @@ use crate::modules::config::{
 
 /// 国际版 API 基址。
 const AI_API_ENDPOINT: &str = "https://www.workbuddy.ai";
+/// 国内版 WorkBuddy 官网 / 新链业务 API 基址（凭据签发域为 workbuddy.cn 时使用）。
+const CN_WORKBUDDY_ENDPOINT: &str = "https://www.workbuddy.cn";
+/// 国际版 CodeBuddy 业务 API 基址（凭据签发域为 codebuddy.ai 时使用）。
+const AI_CODEBUDDY_ENDPOINT: &str = "https://www.codebuddy.ai";
 /// 国际版 OAuth `platform` 参数。
 const AI_OAUTH_PLATFORM: &str = "workbuddy-ai";
 /// 账号 / 响应 `domain` 判据：该后缀视为国际版。
@@ -79,6 +83,81 @@ pub fn codebuddy_domain_for(domain: &str, variant: WbVariant) -> String {
         "www.workbuddy.ai" | "workbuddy.ai" => AI_CODEBUDDY_DOMAIN.to_string(),
         _ => trimmed.to_string(),
     }
+}
+
+/// 将 URL / 域名字段归一化为小写 host：去 scheme、userinfo、端口、路径与结尾点。
+///
+/// 只接受常规 DNS 主机名；空值、非法字符、空标签、IPv6 字面量等一律返回 `None`。
+fn normalized_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = match trimmed.split_once("://") {
+        Some((scheme, rest)) => {
+            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                return None;
+            }
+            rest
+        }
+        None => trimmed,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if authority.starts_with('[') {
+        return None;
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.len() > 253 {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let valid = labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        });
+    valid.then_some(host)
+}
+
+/// 解析 JWT access_token payload 的 `iss` 并返回签发域 host；非 JWT / 解析失败返回 `None`。
+pub fn token_issuer_host(access_token: &str) -> Option<String> {
+    use base64::Engine as _;
+    let payload_part = access_token.trim().split('.').nth(1)?;
+    if payload_part.is_empty() {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_part.trim_end_matches('='))
+        .ok()?;
+    let payload: Value = serde_json::from_slice(&decoded).ok()?;
+    let issuer = payload.get("iss")?.as_str()?;
+    normalized_host(issuer)
+}
+
+/// 官方根域 → 本档位固定业务 API 基址；只认官方根域本身或其子域，拒绝相似域名。
+fn official_api_endpoint_for_host(variant: WbVariant, host: &str) -> Option<&'static str> {
+    let bare = host.strip_prefix("www.").unwrap_or(host);
+    let roots_and_endpoints: &[(&str, &str)] = match variant {
+        WbVariant::Cn => &[
+            ("workbuddy.cn", CN_WORKBUDDY_ENDPOINT),
+            ("codebuddy.cn", WORKBUDDY_API_ENDPOINT),
+        ],
+        WbVariant::Ai => &[
+            ("workbuddy.ai", AI_API_ENDPOINT),
+            ("codebuddy.ai", AI_CODEBUDDY_ENDPOINT),
+        ],
+    };
+    for (root, endpoint) in roots_and_endpoints {
+        if bare == *root || bare.ends_with(&format!(".{root}")) {
+            return Some(endpoint);
+        }
+    }
+    None
 }
 
 /// 域名是否为国际版域（只认后缀，避免相似域名被误判）。
@@ -163,6 +242,19 @@ impl WbVariant {
             Self::Cn => WORKBUDDY_API_ENDPOINT,
             Self::Ai => AI_API_ENDPOINT,
         }
+    }
+
+    /// 业务 API 基址（按凭据签发域解析）：取 access_token（JWT）的 `iss` host，
+    /// 命中本档位官方根域时返回对应固定基址；非 JWT、缺 `iss` 或非官方域返回 `None`。
+    pub fn api_endpoint_for_token(self, access_token: &str) -> Option<&'static str> {
+        let host = token_issuer_host(access_token)?;
+        official_api_endpoint_for_host(self, &host)
+    }
+
+    /// 业务 API 基址（按账号记录的 `domain`）：同样只认官方根域，未知域返回 `None`。
+    pub fn api_endpoint_for_domain(self, domain: &str) -> Option<&'static str> {
+        let host = normalized_host(domain)?;
+        official_api_endpoint_for_host(self, &host)
     }
 
     /// 设备码流程接口前缀（两档位相同）。
@@ -691,5 +783,128 @@ mod tests {
             codebuddy_domain_for("   ", WbVariant::Ai),
             "www.codebuddy.ai"
         );
+    }
+
+    fn fake_jwt_with_issuer(issuer: &str) -> String {
+        use base64::Engine as _;
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let header = engine.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload = engine.encode(json!({"iss": issuer}).to_string());
+        format!("{header}.{payload}.sig")
+    }
+
+    #[test]
+    fn token_issuer_host_parses_jwt_and_rejects_invalid_values() {
+        let token = fake_jwt_with_issuer("https://www.workbuddy.cn/auth/realms/copilot");
+        assert_eq!(
+            token_issuer_host(&token).as_deref(),
+            Some("www.workbuddy.cn")
+        );
+
+        // 端口 / 大写 / 结尾点归一化。
+        let normalized = fake_jwt_with_issuer("https://WWW.WORKBUDDY.CN.:443/auth/realms/copilot");
+        assert_eq!(
+            token_issuer_host(&normalized).as_deref(),
+            Some("www.workbuddy.cn")
+        );
+
+        assert_eq!(token_issuer_host("opaque-token"), None);
+        assert_eq!(token_issuer_host("a.@@@.c"), None);
+        assert_eq!(
+            token_issuer_host("a.e30.c"),
+            None,
+            "payload 无 iss 应为 None"
+        );
+        let non_http = fake_jwt_with_issuer("ftp://www.workbuddy.cn/auth");
+        assert_eq!(token_issuer_host(&non_http), None);
+        let ipv6 = fake_jwt_with_issuer("https://[::1]/auth");
+        assert_eq!(token_issuer_host(&ipv6), None);
+    }
+
+    #[test]
+    fn api_endpoint_for_token_follows_issuer_domain_within_variant() {
+        let cn_wb = fake_jwt_with_issuer("https://www.workbuddy.cn/auth/realms/copilot");
+        let cn_cb = fake_jwt_with_issuer("https://www.codebuddy.cn/auth/realms/copilot");
+        let cn_sub = fake_jwt_with_issuer("https://tencent.sso.codebuddy.cn/auth/realms/copilot");
+        let cn_legacy = fake_jwt_with_issuer("https://copilot.tencent.com/auth/realms/copilot");
+
+        assert_eq!(
+            WbVariant::Cn.api_endpoint_for_token(&cn_wb),
+            Some("https://www.workbuddy.cn")
+        );
+        assert_eq!(
+            WbVariant::Cn.api_endpoint_for_token(&cn_cb),
+            Some("https://www.codebuddy.cn")
+        );
+        assert_eq!(
+            WbVariant::Cn.api_endpoint_for_token(&cn_sub),
+            Some("https://www.codebuddy.cn"),
+            "官方根域的子域映射到固定基址"
+        );
+        assert_eq!(
+            WbVariant::Cn.api_endpoint_for_token(&cn_legacy),
+            None,
+            "非官方根域 issuer 不由本函数映射"
+        );
+        assert_eq!(WbVariant::Cn.api_endpoint_for_token("opaque-token"), None);
+
+        let ai_wb = fake_jwt_with_issuer("https://www.workbuddy.ai/auth/realms/copilot");
+        let ai_cb = fake_jwt_with_issuer("https://www.codebuddy.ai/auth/realms/copilot");
+        assert_eq!(
+            WbVariant::Ai.api_endpoint_for_token(&ai_wb),
+            Some("https://www.workbuddy.ai")
+        );
+        assert_eq!(
+            WbVariant::Ai.api_endpoint_for_token(&ai_cb),
+            Some("https://www.codebuddy.ai")
+        );
+        // 跨档位签发域与相似域名一律不映射。
+        assert_eq!(WbVariant::Ai.api_endpoint_for_token(&cn_cb), None);
+        assert_eq!(WbVariant::Cn.api_endpoint_for_token(&ai_wb), None);
+        let evil = fake_jwt_with_issuer("https://www.workbuddy.cn.evil.com/auth/realms/copilot");
+        assert_eq!(WbVariant::Cn.api_endpoint_for_token(&evil), None);
+        let suffix_only = fake_jwt_with_issuer("https://evilworkbuddy.cn/auth/realms/copilot");
+        assert_eq!(WbVariant::Cn.api_endpoint_for_token(&suffix_only), None);
+    }
+
+    #[test]
+    fn api_endpoint_for_domain_only_accepts_official_roots() {
+        assert_eq!(
+            WbVariant::Cn.api_endpoint_for_domain("www.workbuddy.cn"),
+            Some("https://www.workbuddy.cn")
+        );
+        assert_eq!(
+            WbVariant::Cn.api_endpoint_for_domain("workbuddy.cn"),
+            Some("https://www.workbuddy.cn")
+        );
+        assert_eq!(
+            WbVariant::Cn.api_endpoint_for_domain("www.codebuddy.cn"),
+            Some("https://www.codebuddy.cn")
+        );
+        assert_eq!(
+            WbVariant::Cn.api_endpoint_for_domain("https://www.codebuddy.cn/profile"),
+            Some("https://www.codebuddy.cn")
+        );
+        assert_eq!(
+            WbVariant::Cn.api_endpoint_for_domain("attacker.example"),
+            None
+        );
+        assert_eq!(
+            WbVariant::Cn.api_endpoint_for_domain("www.workbuddy.cn.evil.com"),
+            None
+        );
+        assert_eq!(
+            WbVariant::Ai.api_endpoint_for_domain("www.workbuddy.ai"),
+            Some("https://www.workbuddy.ai")
+        );
+        assert_eq!(
+            WbVariant::Ai.api_endpoint_for_domain("www.codebuddy.ai"),
+            Some("https://www.codebuddy.ai")
+        );
+        assert_eq!(
+            WbVariant::Ai.api_endpoint_for_domain("www.codebuddy.cn"),
+            None
+        );
+        assert_eq!(WbVariant::Ai.api_endpoint_for_domain(""), None);
     }
 }

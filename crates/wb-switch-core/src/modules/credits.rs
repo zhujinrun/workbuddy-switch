@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 use crate::modules::account::{
-    account_display_name, build_auth_headers, enterprise_id_of, is_enterprise_account, variant_of,
+    self, account_display_name, build_auth_headers, enterprise_id_of, is_enterprise_account,
+    variant_of,
 };
 use crate::modules::config::{
     http_request, is_route_missing, load_checkin_config, now_ms, session_only_mode_enabled,
@@ -22,6 +23,7 @@ use crate::modules::variant::WbVariant;
 /// 旧资源接口路径后缀（按档位生成完整候选，见 `WbVariant::billing_paths`）。
 const USER_RESOURCE_SUFFIX: &str = "/get-user-resource";
 const WORKBUDDY_WEB_ENDPOINT: &str = "https://www.workbuddy.cn";
+const AI_CODEBUDDY_WEB_ENDPOINT: &str = "https://www.codebuddy.ai";
 const RESOURCE_SUMMARY_PATH: &str = "/billing/meter/get-user-resource-summary";
 const RESOURCE_PAID_PACKAGES_PATH: &str = "/billing/meter/get-user-resource-paid-packages";
 const RESOURCE_FREE_PACKAGES_PATH: &str = "/billing/meter/get-user-resource-free-packages";
@@ -426,6 +428,7 @@ fn request_origin(url: &str) -> &'static str {
     // 只认「host 完全相同或后接 `/`」的前缀，避免相似域名被误当成已知 origin。
     [
         WbVariant::Ai.api_endpoint(),
+        AI_CODEBUDDY_WEB_ENDPOINT,
         WORKBUDDY_WEB_ENDPOINT,
         WORKBUDDY_API_ENDPOINT,
     ]
@@ -487,28 +490,13 @@ fn free_packages_body() -> Value {
     })
 }
 
-/// 按账号档位/域名选本次请求的基址。
+/// 本次请求的业务接口基址：统一按凭据签发域解析（见 [`account::api_base`]）。
 ///
-/// - 国际版：固定国际版 API 域（不做域名兜底，避免把 AI token 打到国内域）；
-/// - 国内版：保持既有 domain 逻辑（workbuddy.cn / codebuddy.cn 二选一）。
+/// 签发域（JWT `iss`）优先于账号记录 `domain`，再回落档位默认端点；只返回官方固定
+/// host。覆盖国内版 `workbuddy.cn` / `codebuddy.cn` 与国际版 `workbuddy.ai` /
+/// `codebuddy.ai` 四个根域，避免 token 签发域与请求域不一致被网关拒绝。
 pub fn api_base_for(account: &Value) -> &'static str {
-    if variant_of(account) == WbVariant::Ai {
-        return WbVariant::Ai.api_endpoint();
-    }
-    // 官网脚本使用相对路径，实际请求的是当前登录 origin。账号库中的 CN
-    // OAuth token 默认签发给 www.codebuddy.cn；若把它固定发往
-    // www.workbuddy.cn，令牌域和 X-Domain 会不一致并被网关拒绝。
-    // 这里只在已知官方 origin 间选择，不允许账号数据拼出任意主机。
-    match account
-        .get("domain")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("workbuddy.cn") | Some("www.workbuddy.cn") => WORKBUDDY_WEB_ENDPOINT,
-        _ => WORKBUDDY_API_ENDPOINT,
-    }
+    account::api_base(account)
 }
 
 /// 依次尝试路径候选，**只有 404 才回落**到下一个候选。
@@ -1045,7 +1033,7 @@ fn enterprise_credit_result(account: &Value, response: &Value, now: i64) -> Valu
 }
 
 /// 企业配额取数：注入企业 ID 后复用 `authenticated_post`（惰性刷新 + 401 重试一次
-/// + 信封短路全部继承），域名沿用 `api_base_for` 的档位分派。
+/// + 信封短路全部继承），域名沿用 `api_base_for` 的凭据签发域解析。
 async fn fetch_enterprise_credit(account: &Value, enterprise_id: &str, now: i64) -> Value {
     let mut working_account = account.clone();
     if let Some(object) = working_account.as_object_mut() {
@@ -1462,6 +1450,10 @@ mod tests {
         assert_eq!(
             request_origin("https://www.workbuddy.cn/x"),
             WORKBUDDY_WEB_ENDPOINT
+        );
+        assert_eq!(
+            request_origin("https://www.codebuddy.ai/billing/meter/daily-checkin"),
+            AI_CODEBUDDY_WEB_ENDPOINT
         );
         assert_eq!(
             request_origin("https://www.codebuddy.cn/x"),

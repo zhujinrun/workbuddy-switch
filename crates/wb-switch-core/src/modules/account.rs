@@ -629,6 +629,26 @@ pub fn envelope_token_error(account: &Value) -> Option<String> {
     None
 }
 
+/// 账号业务接口基址（唯一解析入口）。
+///
+/// 优先级：凭据签发域（access_token JWT `iss` 命中本档位官方根域）→ 账号记录的
+/// `domain`（同样只认官方根域）→ 档位默认端点。只返回官方固定 host，账号数据里的
+/// 任意域名都不会被拼进请求地址。
+pub fn api_base(account: &Value) -> &'static str {
+    let variant = variant_of(account);
+    if let Some(base) =
+        get_str(account, "access_token").and_then(|token| variant.api_endpoint_for_token(&token))
+    {
+        return base;
+    }
+    if let Some(base) =
+        get_str(account, "domain").and_then(|domain| variant.api_endpoint_for_domain(&domain))
+    {
+        return base;
+    }
+    variant.api_endpoint()
+}
+
 /// 构造与官方对齐的请求头。对照 server.py `build_auth_headers`。
 ///
 /// 注意：`access_token` 为加密信封对象时 `get_str` 取不到值，这里会产出空
@@ -652,7 +672,15 @@ pub fn build_auth_headers(account: &Value) -> HashMap<String, String> {
         headers.insert("X-Enterprise-Id".to_string(), eid.clone());
         headers.insert("X-Tenant-Id".to_string(), eid);
     }
-    if let Some(domain) = get_str(account, "domain") {
+    // X-Domain 跟随凭据签发域：access_token 的 `iss` 命中本档位官方根域时以它为准，
+    // 否则沿用账号记录的 domain，避免域名与签发域不一致被网关一致性校验拒绝。
+    let issued_domain = get_str(account, "access_token").and_then(|token| {
+        let host = crate::modules::variant::token_issuer_host(&token)?;
+        variant_of(account)
+            .api_endpoint_for_domain(&host)
+            .map(|_| host)
+    });
+    if let Some(domain) = issued_domain.or_else(|| get_str(account, "domain")) {
         headers.insert("X-Domain".to_string(), domain);
     }
     headers
@@ -1531,6 +1559,130 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn fake_jwt_with_issuer(issuer: &str) -> String {
+        use base64::Engine as _;
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let header = engine.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let payload = engine.encode(json!({"iss": issuer}).to_string());
+        format!("{header}.{payload}.sig")
+    }
+
+    #[test]
+    fn api_base_prefers_token_issuer_then_domain_then_variant_default() {
+        let cn_wb_issuer = json!({
+            "uid": "u-1",
+            "variant": "cn",
+            "domain": "www.codebuddy.cn",
+            "access_token": fake_jwt_with_issuer("https://www.workbuddy.cn/auth/realms/copilot"),
+        });
+        assert_eq!(api_base(&cn_wb_issuer), "https://www.workbuddy.cn");
+
+        let cn_cb_issuer = json!({
+            "uid": "u-2",
+            "variant": "cn",
+            "domain": "www.workbuddy.cn",
+            "access_token": fake_jwt_with_issuer("https://www.codebuddy.cn/auth/realms/copilot"),
+        });
+        assert_eq!(api_base(&cn_cb_issuer), "https://www.codebuddy.cn");
+
+        // 非 JWT / 无签发域：按账号 domain 的官方根域解析。
+        let cn_domain = json!({
+            "uid": "u-3",
+            "domain": "www.workbuddy.cn",
+            "access_token": "opaque-token",
+        });
+        assert_eq!(api_base(&cn_domain), "https://www.workbuddy.cn");
+
+        let unknown_domain = json!({
+            "uid": "u-4",
+            "domain": "attacker.example",
+            "access_token": "opaque-token",
+        });
+        assert_eq!(api_base(&unknown_domain), "https://www.codebuddy.cn");
+
+        assert_eq!(api_base(&json!({"uid": "u-5"})), "https://www.codebuddy.cn");
+
+        let ai_domain = json!({
+            "uid": "u-6",
+            "variant": "ai",
+            "domain": "www.codebuddy.ai",
+            "access_token": "opaque-token",
+        });
+        assert_eq!(api_base(&ai_domain), "https://www.codebuddy.ai");
+
+        let ai_wb_issuer = json!({
+            "uid": "u-7",
+            "variant": "ai",
+            "domain": "www.workbuddy.ai",
+            "access_token": fake_jwt_with_issuer("https://www.workbuddy.ai/auth/realms/copilot"),
+        });
+        assert_eq!(api_base(&ai_wb_issuer), "https://www.workbuddy.ai");
+
+        // 跨档位签发域不映射，回落账号 domain / 档位默认端点。
+        let cross_variant = json!({
+            "uid": "u-8",
+            "variant": "ai",
+            "domain": "www.workbuddy.ai",
+            "access_token": fake_jwt_with_issuer("https://www.codebuddy.cn/auth/realms/copilot"),
+        });
+        assert_eq!(api_base(&cross_variant), "https://www.workbuddy.ai");
+    }
+
+    #[test]
+    fn auth_headers_x_domain_follows_token_issuer_when_official() {
+        let issued = json!({
+            "uid": "u-1",
+            "variant": "cn",
+            "domain": "www.codebuddy.cn",
+            "access_token": fake_jwt_with_issuer("https://www.workbuddy.cn/auth/realms/copilot"),
+        });
+        assert_eq!(
+            build_auth_headers(&issued)
+                .get("X-Domain")
+                .map(String::as_str),
+            Some("www.workbuddy.cn")
+        );
+
+        let legacy = json!({
+            "uid": "u-2",
+            "domain": "www.codebuddy.cn",
+            "access_token": "opaque-token",
+        });
+        assert_eq!(
+            build_auth_headers(&legacy)
+                .get("X-Domain")
+                .map(String::as_str),
+            Some("www.codebuddy.cn")
+        );
+
+        // 非官方根域 issuer 不改写既有 domain。
+        let legacy_issuer = json!({
+            "uid": "u-3",
+            "domain": "www.codebuddy.cn",
+            "access_token": fake_jwt_with_issuer("https://copilot.tencent.com/auth/realms/copilot"),
+        });
+        assert_eq!(
+            build_auth_headers(&legacy_issuer)
+                .get("X-Domain")
+                .map(String::as_str),
+            Some("www.codebuddy.cn")
+        );
+
+        // 缺 domain 字段时由官方签发域补齐；都无法判定则不带该头。
+        let no_domain = json!({
+            "uid": "u-4",
+            "access_token": fake_jwt_with_issuer("https://www.codebuddy.cn/auth/realms/copilot"),
+        });
+        assert_eq!(
+            build_auth_headers(&no_domain)
+                .get("X-Domain")
+                .map(String::as_str),
+            Some("www.codebuddy.cn")
+        );
+        let opaque_no_domain = json!({"uid": "u-5", "access_token": "opaque-token"});
+        assert!(!build_auth_headers(&opaque_no_domain).contains_key("X-Domain"));
     }
 }
 

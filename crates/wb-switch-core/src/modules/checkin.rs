@@ -29,7 +29,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::modules::account::{
-    account_display_name, build_auth_headers, load_accounts, variant_of,
+    self, account_display_name, build_auth_headers, load_accounts, variant_of,
 };
 use crate::modules::config::{
     add_checkin_log, http_request, is_route_missing, load_checkin_config, load_checkin_logs,
@@ -145,7 +145,7 @@ async fn checkin_request_once(path: &str, account: &Value, variant: WbVariant) -
     if let Some(err) = refresh::plaintext_credential_block_reason(account) {
         return json!({"code": -2, "message": err});
     }
-    let url = format!("{}{path}", variant.api_endpoint());
+    let url = format!("{}{path}", account::api_base(account));
     let headers = build_auth_headers(account);
     let mut resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
     // 国际版「未开放 / 已过期」类业务码：直接返回，绝不刷新、绝不重试。

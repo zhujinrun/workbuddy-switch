@@ -271,12 +271,15 @@ fn keepalive_should_refresh(
     }
 }
 
-/// 刷新接口 URL：域名与路径前缀都按账号自身档位选（缺档位字段 → 国内版，零回归）。
+/// 刷新接口 URL：基址按凭据签发域解析（`account::api_base`），路径前缀按账号档位选。
+///
+/// 旧账号（无签发域可解析）回落档位默认端点，与原行为逐字一致；新链 CN token 签发域
+/// 为 workbuddy.cn 时不会再被发往 codebuddy.cn 触发跨域 401。
 fn refresh_url(account: &Value) -> String {
     let variant = crate::modules::account::variant_of(account);
     format!(
         "{}{}/auth/token/refresh",
-        variant.api_endpoint(),
+        account::api_base(account),
         variant.api_prefix()
     )
 }
@@ -700,6 +703,48 @@ mod tests {
         assert_ne!(
             refresh_url(&json!({"variant": "ai"})),
             refresh_url(&json!({"variant": "cn"}))
+        );
+    }
+
+    /// 签发域优先：国内版新链（iss=workbuddy.cn）刷新不能被发往 codebuddy.cn。
+    #[test]
+    fn refresh_url_follows_token_issuer_domain() {
+        use base64::Engine as _;
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let jwt = |iss: &str| {
+            format!(
+                "{}.{}.sig",
+                engine.encode("{}"),
+                engine.encode(json!({"iss": iss}).to_string())
+            )
+        };
+        assert_eq!(
+            refresh_url(&json!({
+                "uid": "u-1",
+                "variant": "cn",
+                "domain": "www.codebuddy.cn",
+                "access_token": jwt("https://www.workbuddy.cn/auth/realms/copilot"),
+            })),
+            "https://www.workbuddy.cn/v2/plugin/auth/token/refresh"
+        );
+        assert_eq!(
+            refresh_url(&json!({
+                "uid": "u-2",
+                "variant": "cn",
+                "domain": "www.workbuddy.cn",
+                "access_token": jwt("https://www.codebuddy.cn/auth/realms/copilot"),
+            })),
+            "https://www.codebuddy.cn/v2/plugin/auth/token/refresh"
+        );
+        // 非官方 issuer 不参与映射，回落账号 domain 的官方根域。
+        assert_eq!(
+            refresh_url(&json!({
+                "uid": "u-3",
+                "variant": "cn",
+                "domain": "www.workbuddy.cn",
+                "access_token": jwt("https://copilot.tencent.com/auth/realms/copilot"),
+            })),
+            "https://www.workbuddy.cn/v2/plugin/auth/token/refresh"
         );
     }
 
