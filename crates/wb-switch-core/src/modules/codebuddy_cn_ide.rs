@@ -1,8 +1,9 @@
-//! CodeBuddy CN IDE（桌面客户端）账号切换。
+//! CodeBuddy CN IDE（官方 5.1.x 更名后为 WorkBuddy Code CN，桌面客户端）账号切换。
 //!
 //! 复用 WorkBuddy 账号库中的 CN token（www.codebuddy.cn），写入
 //! `~/Library/Application Support/CodeBuddy CN/.../state.vscdb` 的 Safe Storage
-//! secret，并可选重启 CodeBuddy CN。与 CodeBuddy CLI（`~/.codebuddy`）完全独立。
+//! secret，并可选重启 IDE。新旧名称共用同一用户数据目录（`CodeBuddy CN`），
+//! 与 CodeBuddy CLI（`~/.codebuddy`）完全独立。
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -28,8 +29,9 @@ use crate::modules::vscode_cn_inject::{
 const STATE_FILE: &str = "codebuddy_cn_ide.json";
 #[cfg(target_os = "macos")]
 const MACOS_BUNDLE_ID: &str = "com.tencent.codebuddycn";
+/// 2026 官方更名后的应用名在前，旧版应用名继续兼容（升级安装可能仍沿用旧名）。
 #[cfg(target_os = "macos")]
-const MACOS_APP_NAME: &str = "CodeBuddy CN.app";
+const MACOS_APP_NAMES: [&str; 2] = ["WorkBuddy Code CN.app", "CodeBuddy CN.app"];
 
 fn state_path() -> PathBuf {
     store_dir().join(STATE_FILE)
@@ -214,23 +216,27 @@ fn windows_image_stem(name: &str) -> &str {
     }
 }
 
-/// 精确映像名：`CodeBuddy CN`（忽略 .exe / 路径 / 大小写）。
+/// 精确映像名：`WorkBuddy Code CN`（更名后）或 `CodeBuddy CN`（旧版），忽略 .exe / 路径 / 大小写。
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 fn is_codebuddy_cn_image_name(name: &str) -> bool {
-    windows_image_stem(name).eq_ignore_ascii_case("CodeBuddy CN")
+    let stem = windows_image_stem(name);
+    stem.eq_ignore_ascii_case("WorkBuddy Code CN") || stem.eq_ignore_ascii_case("CodeBuddy CN")
 }
 
 fn is_plain_codebuddy_image_name(name: &str) -> bool {
     windows_image_stem(name).eq_ignore_ascii_case("CodeBuddy")
 }
 
-/// 路径是否含独立目录分量 `CodeBuddy CN`（安装目录，不是国际版 `CodeBuddy`）。
+/// 路径是否含独立目录分量 `WorkBuddy Code CN`（更名后）或 `CodeBuddy CN`（旧版，升级沿用），
+/// 不是国际版安装目录 `CodeBuddy` / `WorkBuddy Code`。
 fn path_contains_codebuddy_cn_dir(path: &str) -> bool {
-    path.split(['\\', '/'])
-        .any(|part| part.eq_ignore_ascii_case("CodeBuddy CN"))
+    path.split(['\\', '/']).any(|part| {
+        part.eq_ignore_ascii_case("WorkBuddy Code CN") || part.eq_ignore_ascii_case("CodeBuddy CN")
+    })
 }
 
-/// Windows CN 可执行文件：`CodeBuddy CN.exe`，或位于 `CodeBuddy CN\` 目录下的 `CodeBuddy.exe`。
+/// Windows CN 可执行文件：`WorkBuddy Code CN.exe` / `CodeBuddy CN.exe`，
+/// 或位于 CN 安装目录下的旧文件名 `CodeBuddy.exe`。
 /// 国际版 `%LOCALAPPDATA%\Programs\CodeBuddy\CodeBuddy.exe` 不算。
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 fn is_codebuddy_cn_windows_exe(path: &str) -> bool {
@@ -249,17 +255,22 @@ fn persist_cn_app_cache(path: &Path) {
 
 #[cfg(target_os = "macos")]
 fn macos_cn_app_candidates(home: &Path) -> Vec<PathBuf> {
-    vec![
-        PathBuf::from("/Applications").join(MACOS_APP_NAME),
-        home.join("Applications").join(MACOS_APP_NAME),
-    ]
+    let mut out = Vec::new();
+    for app in MACOS_APP_NAMES {
+        out.push(PathBuf::from("/Applications").join(app));
+        out.push(home.join("Applications").join(app));
+    }
+    out
 }
 
 #[cfg(target_os = "macos")]
 fn macos_cn_main_patterns(resolved_app: Option<&Path>) -> Vec<String> {
     match resolved_app {
         Some(app) => vec![format!("{}/Contents/MacOS", app.display())],
-        None => vec!["CodeBuddy CN.app/Contents/MacOS".to_string()],
+        None => MACOS_APP_NAMES
+            .iter()
+            .map(|app| format!("{app}/Contents/MacOS"))
+            .collect(),
     }
 }
 
@@ -267,7 +278,10 @@ fn macos_cn_main_patterns(resolved_app: Option<&Path>) -> Vec<String> {
 fn macos_cn_bundle_patterns(resolved_app: Option<&Path>) -> Vec<String> {
     match resolved_app {
         Some(app) => vec![app.display().to_string()],
-        None => vec!["CodeBuddy CN.app".to_string()],
+        None => MACOS_APP_NAMES
+            .iter()
+            .map(|app| (*app).to_string())
+            .collect(),
     }
 }
 
@@ -339,13 +353,15 @@ fn windows_cn_fallback_exe_candidates(
             out.push(p);
         }
     };
-    let folders = ["CodeBuddy CN"];
-    let exe_names = ["CodeBuddy CN.exe", "CodeBuddy.exe"];
+    // 更名后的全新安装 → 旧名升级安装 → 沿用旧版 CodeBuddy.exe 文件名的更早版本。
+    let variants = [
+        ("WorkBuddy Code CN", "WorkBuddy Code CN.exe"),
+        ("CodeBuddy CN", "CodeBuddy CN.exe"),
+        ("CodeBuddy CN", "CodeBuddy.exe"),
+    ];
     let mut push_install = |base: PathBuf| {
-        for folder in folders {
-            for exe in exe_names {
-                push(base.join(folder).join(exe));
-            }
+        for (folder, exe) in variants {
+            push(base.join(folder).join(exe));
         }
     };
     if let Some(local) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
@@ -406,7 +422,7 @@ fn is_existing_cn_exe(path: &Path) -> bool {
 #[cfg(target_os = "windows")]
 fn windows_cn_cim_process_script() -> &'static str {
     "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | \
-         Where-Object { $_.Name -eq 'CodeBuddy CN.exe' -or $_.Name -eq 'CodeBuddy.exe' } | \
+         Where-Object { $_.Name -eq 'WorkBuddy Code CN.exe' -or $_.Name -eq 'CodeBuddy CN.exe' -or $_.Name -eq 'CodeBuddy.exe' } | \
          ForEach-Object { '{0}|{1}|{2}' -f $_.ProcessId, $_.Name, $_.ExecutablePath }"
 }
 
@@ -423,6 +439,9 @@ fn windows_cn_process_rows() -> Vec<process::WindowsProcessRow> {
         }
     }
     let mut rows = Vec::new();
+    rows.extend(process::windows_tasklist_image_rows(
+        "WorkBuddy Code CN.exe",
+    ));
     rows.extend(process::windows_tasklist_image_rows("CodeBuddy CN.exe"));
     rows.extend(process::windows_tasklist_image_rows("CodeBuddy.exe"));
     rows.into_iter()
@@ -451,7 +470,7 @@ fn windows_cn_registry_exe_candidates() -> Vec<PathBuf> {
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $out = @()
-$names = @('CodeBuddy CN.exe', 'CodeBuddy.exe')
+$names = @('WorkBuddy Code CN.exe', 'CodeBuddy CN.exe', 'CodeBuddy.exe')
 $appHives = @(
   'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
   'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
@@ -479,11 +498,12 @@ foreach ($hive in $unHives) {
     if (-not $dn) { return }
     $dnl = [string]$dn
     if ($dnl -match 'workbuddy-switch|wb-switch') { return }
-    if ($dnl -notmatch 'CodeBuddy CN') { return }
+    if ($dnl -notmatch 'WorkBuddy Code CN|CodeBuddy CN') { return }
     $icon = $_.GetValue('DisplayIcon')
     if ($icon) { $out += [string]$icon }
     $loc = $_.GetValue('InstallLocation')
     if ($loc) {
+      $out += [string](Join-Path $loc 'WorkBuddy Code CN.exe')
       $out += [string](Join-Path $loc 'CodeBuddy CN.exe')
       $out += [string](Join-Path $loc 'CodeBuddy.exe')
     }
@@ -564,6 +584,7 @@ fn linux_cmdline_is_codebuddy_cn(cmdline: &str) -> bool {
         return false;
     }
     cmdline.contains("CodeBuddy CN")
+        || lower.contains("workbuddy code cn")
         || lower.contains("codebuddy-cn")
         || lower.contains("codebuddycn")
         // deb 包把二进制装成 buddycn（/usr/share/buddycn/buddycn），
@@ -1381,19 +1402,31 @@ mod tests {
     fn cn_image_name_is_exact_not_international_codebuddy() {
         assert!(is_codebuddy_cn_image_name("CodeBuddy CN.exe"));
         assert!(is_codebuddy_cn_image_name("codebuddy cn"));
+        assert!(is_codebuddy_cn_image_name("WorkBuddy Code CN.exe"));
+        assert!(is_codebuddy_cn_image_name("workbuddy code cn"));
         assert!(is_codebuddy_cn_image_name(
             r"D:\Users\demo\AppData\Local\Programs\CodeBuddy CN\CodeBuddy CN.exe"
         ));
+        assert!(is_codebuddy_cn_image_name(
+            r"D:\Users\demo\AppData\Local\Programs\WorkBuddy Code CN\WorkBuddy Code CN.exe"
+        ));
         assert!(!is_codebuddy_cn_image_name("CodeBuddy.exe"));
         assert!(!is_codebuddy_cn_image_name("CodeBuddy"));
+        assert!(!is_codebuddy_cn_image_name("WorkBuddy Code.exe"));
         assert!(!is_codebuddy_cn_image_name("WorkBuddy.exe"));
         assert!(!is_codebuddy_cn_image_name("workbuddy-switch.exe"));
         assert!(!is_codebuddy_cn_image_name("wb-switch"));
         assert!(is_codebuddy_cn_windows_exe(
             r"C:\Users\demo\AppData\Local\Programs\CodeBuddy CN\CodeBuddy.exe"
         ));
+        assert!(is_codebuddy_cn_windows_exe(
+            r"C:\Users\demo\AppData\Local\Programs\WorkBuddy Code CN\WorkBuddy Code CN.exe"
+        ));
         assert!(!is_codebuddy_cn_windows_exe(
             r"C:\Users\demo\AppData\Local\Programs\CodeBuddy\CodeBuddy.exe"
+        ));
+        assert!(!is_codebuddy_cn_windows_exe(
+            r"C:\Users\demo\AppData\Local\Programs\WorkBuddy Code\WorkBuddy Code.exe"
         ));
     }
 
@@ -1406,13 +1439,15 @@ mod tests {
 1004|crashpad_handler|C:\\x\\crashpad_handler.exe
 1005|wb-switch|
 1006|CodeBuddy|C:\\Users\\demo\\AppData\\Local\\Programs\\CodeBuddy CN\\CodeBuddy.exe
+1007|WorkBuddy Code CN|C:\\Users\\demo\\AppData\\Local\\Programs\\WorkBuddy Code CN\\WorkBuddy Code CN.exe
+1008|WorkBuddy Code|C:\\Users\\demo\\AppData\\Local\\Programs\\WorkBuddy Code\\WorkBuddy Code.exe
 ";
         let kept: Vec<u32> = process::parse_windows_process_rows(stdout)
             .into_iter()
             .filter(keep_windows_cn_row)
             .map(|row| row.pid)
             .collect();
-        assert_eq!(kept, vec![1003, 1006]);
+        assert_eq!(kept, vec![1003, 1006, 1007]);
     }
 
     #[test]
@@ -1431,12 +1466,18 @@ mod tests {
         assert!(s
             .iter()
             .any(|p| p.contains("Programs") && p.contains("CodeBuddy CN.exe")));
+        assert!(s.iter().any(|p| p.contains("Programs")
+            && p.contains("WorkBuddy Code CN")
+            && p.contains("WorkBuddy Code CN.exe")));
         assert!(s
             .iter()
             .any(|p| p.contains("CodeBuddy CN") && p.contains("CodeBuddy.exe")));
         assert!(s
             .iter()
             .any(|p| p.contains("Program Files") && p.contains("CodeBuddy CN.exe")));
+        assert!(s
+            .iter()
+            .any(|p| p.contains("Program Files") && p.contains("WorkBuddy Code CN.exe")));
         assert!(!s
             .iter()
             .any(|p| { p.contains("CodeBuddy.exe") && !path_contains_codebuddy_cn_dir(p) }));
@@ -1448,6 +1489,9 @@ mod tests {
             "/opt/codebuddy-cn/codebuddy-cn --foo"
         ));
         assert!(linux_cmdline_is_codebuddy_cn("/usr/bin/CodeBuddy CN"));
+        assert!(linux_cmdline_is_codebuddy_cn(
+            "/opt/WorkBuddy Code CN/WorkBuddy Code CN"
+        ));
         assert!(linux_exe_is_codebuddy_cn(Path::new(
             "/usr/bin/codebuddy-cn"
         )));
@@ -1583,11 +1627,17 @@ mod tests {
     fn macos_cn_pattern_fallback_does_not_match_international_codebuddy() {
         assert_eq!(
             macos_cn_main_patterns(None),
-            vec!["CodeBuddy CN.app/Contents/MacOS".to_string()]
+            vec![
+                "WorkBuddy Code CN.app/Contents/MacOS".to_string(),
+                "CodeBuddy CN.app/Contents/MacOS".to_string(),
+            ]
         );
         assert_eq!(
             macos_cn_bundle_patterns(None),
-            vec!["CodeBuddy CN.app".to_string()]
+            vec![
+                "WorkBuddy Code CN.app".to_string(),
+                "CodeBuddy CN.app".to_string(),
+            ]
         );
         assert_eq!(
             macos_cn_main_patterns(Some(Path::new("/Applications/CodeBuddy CN.app"))),
@@ -1601,11 +1651,15 @@ mod tests {
         assert_eq!(
             s,
             vec![
+                "/Applications/WorkBuddy Code CN.app".to_string(),
+                "/Users/tester/Applications/WorkBuddy Code CN.app".to_string(),
                 "/Applications/CodeBuddy CN.app".to_string(),
                 "/Users/tester/Applications/CodeBuddy CN.app".to_string(),
             ]
         );
-        assert!(!s.iter().any(|p| p.ends_with("CodeBuddy.app")));
+        assert!(!s
+            .iter()
+            .any(|p| p.ends_with("CodeBuddy.app") || p.ends_with("WorkBuddy Code.app")));
     }
 
     #[cfg(target_os = "macos")]
@@ -1617,15 +1671,17 @@ mod tests {
              6001 /Applications/CodeBuddy CN.app/Contents/MacOS/CodeBuddy CN --foo\n\
              6002 /Applications/CodeBuddy.app/Contents/MacOS/CodeBuddy\n\
              6003 /bin/zsh -c 'echo CodeBuddy CN.app mention via wb-switch'\n\
-             6004 /Applications/CodeBuddy CN.app/Contents/Resources/helper\n"
+             6004 /Applications/CodeBuddy CN.app/Contents/Resources/helper\n\
+             6005 /Applications/WorkBuddy Code CN.app/Contents/MacOS/WorkBuddy Code CN --foo\n\
+             6006 /Applications/WorkBuddy Code.app/Contents/MacOS/WorkBuddy Code --foo\n"
         );
         let main_kept = process::filter_ps_rows(&stdout, &macos_cn_main_patterns(None), self_pid);
         let main_pids: Vec<u32> = main_kept.iter().map(|(pid, _)| *pid).collect();
-        assert_eq!(main_pids, vec![6001]);
+        assert_eq!(main_pids, vec![6001, 6005]);
 
         let bundle_kept =
             process::filter_ps_rows(&stdout, &macos_cn_bundle_patterns(None), self_pid);
         let bundle_pids: Vec<u32> = bundle_kept.iter().map(|(pid, _)| *pid).collect();
-        assert_eq!(bundle_pids, vec![6001, 6004]);
+        assert_eq!(bundle_pids, vec![6001, 6004, 6005]);
     }
 }
