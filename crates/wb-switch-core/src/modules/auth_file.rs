@@ -304,13 +304,15 @@ pub fn build_auth_obj(acc: &Value) -> Value {
             "expiresIn".to_string(),
             json!(((expires_at - now) / 1000).max(0)),
         );
-        let refresh_exp = raw
-            .and_then(|r| r.get("refreshExpiresAt"))
+        // refreshExpiresAt 优先沿用 auth_raw 中的真实值，缺失时回退账号库顶层字段，
+        // 最后才退回 access token 过期时间；不能用 access 过期时间冒充 refresh 过期时间。
+        let refresh_exp = obj
+            .get("refreshExpiresAt")
             .and_then(|v| v.as_i64())
+            .filter(|v| *v > 0)
+            .or_else(|| acc.get("refreshExpiresAt").and_then(|v| v.as_i64()))
             .unwrap_or(expires_at);
-        if !obj.contains_key("refreshExpiresAt") {
-            obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
-        }
+        obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
         obj.insert(
             "refreshExpiresIn".to_string(),
             json!(((refresh_exp - now) / 1000).max(0)),
@@ -318,6 +320,9 @@ pub fn build_auth_obj(acc: &Value) -> Value {
     } else {
         setdefault(&mut obj, "expiresIn", json!(0));
         setdefault(&mut obj, "refreshExpiresIn", json!(0));
+        if let Some(refresh_exp) = acc.get("refreshExpiresAt").and_then(|v| v.as_i64()) {
+            setdefault(&mut obj, "refreshExpiresAt", json!(refresh_exp));
+        }
     }
     setdefault(&mut obj, "notBeforePolicy", json!(0));
     setdefault(&mut obj, "sessionState", json!(""));
@@ -1354,6 +1359,26 @@ mod tests {
                 "被拒切换不得改写 .info"
             );
         }
+    }
+
+    #[test]
+    fn build_auth_obj_falls_back_refresh_expiry_to_account_record() {
+        let now = now_ms();
+        let acc = json!({
+            "access_token": "at",
+            "refresh_token": "rt",
+            "expiresAt": now + 3_600_000,
+            "refreshExpiresAt": now + 30 * 86_400_000,
+            // OAuth token 响应只给 refreshExpiresIn，auth_raw 里没有 refreshExpiresAt。
+            "auth_raw": {"accessToken": "at", "refreshToken": "rt", "refreshExpiresIn": 2592000},
+        });
+        let auth = build_auth_obj(&acc);
+        assert_eq!(auth["refreshExpiresAt"], now + 30 * 86_400_000);
+        assert!(
+            (30 * 86_400 - 1..=30 * 86_400).contains(&auth["refreshExpiresIn"].as_i64().unwrap())
+        );
+        assert!(auth["lastRefreshTime"].as_i64().unwrap() >= now);
+        assert!((3598..=3600).contains(&auth["expiresIn"].as_i64().unwrap()));
     }
 
     #[test]
