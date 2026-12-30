@@ -156,3 +156,16 @@ workbuddy-switch status       # 终端查看当前账号
 ## 许可
 
 [MIT](./LICENSE)
+
+
+## 配套工具：手动登录模式下的「先复制再关联」（`tools/session-bridge/`）
+
+社区反馈：WorkBuddy 5.13+ 与切换器共用账号令牌时，若未开启「仅会话关联模式」，后台保活/惰性刷新/积分查询与客户端争抢一次性轮换的 `refresh_token`，容易引发 `12153 refresh token revoked` 顶号；而默认「切换」流程末尾固定写入登录认证并重启 WorkBuddy。
+
+仓库新增 `tools/session-bridge/` 目录，提供一个可选的本地辅助脚本包（不修改原可执行文件逻辑），用于**只复制会话并建立关联、不切换登录态、不自动启动 WorkBuddy** 的场景：
+
+- 通过独立桥接副本调用 Switch 原生 `copy_sessions_cross` / `session_links_preview_cross` / `session_sync_cross` 命令；
+- 支持多目标账号批量执行、执行前关闭客户端与本地认证文件备份（仅备份不写回）、完成后弹窗通知；
+- 强制开启「仅会话关联模式」，保证底层不触发 Token 刷新。
+
+详见 [`tools/session-bridge/README.md`](tools/session-bridge/README.md)。
